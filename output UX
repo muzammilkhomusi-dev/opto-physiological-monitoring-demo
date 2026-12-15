@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CareLight Healthcare — Patient OPM View</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --cl-navy: #0B2545;
+      --cl-navy-deep: #071930;
+      --cl-teal: #00A896;
+      --cl-teal-light: #02C39A;
+      --cl-teal-soft: rgba(0, 168, 150, 0.11);
+      --cl-teal-border: rgba(0, 168, 150, 0.25);
+      --cl-bg: #EBF1F5;
+      --cl-surface: #FFFFFF;
+      --cl-surface-alt: #F6FAFC;
+      --cl-text: #10243E;
+      --cl-muted: #546A80;
+      --cl-border: #DCE6EE;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background:
+        radial-gradient(circle at 20% 15%, rgba(2, 195, 154, 0.12), transparent 42%),
+        radial-gradient(circle at 85% 85%, rgba(11, 37, 69, 0.08), transparent 45%),
+        var(--cl-bg);
+      color: var(--cl-text);
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 2.25rem 1rem;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .mono {
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* iPhone Device Frame */
+    .iphone-frame {
+      width: 100%;
+      max-width: 412px;
+      background: #141920;
+      border-radius: 52px;
+      padding: 13px;
+      box-shadow:
+        0 30px 70px -18px rgba(7, 25, 48, 0.42),
+        0 0 0 2px #2B3440,
+        inset 0 0 0 2px #090C10;
+      position: relative;
+    }
+
+    .iphone-screen {
+      background: #F4F9F8;
+      border-radius: 40px;
+      overflow: hidden;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Dynamic Island */
+    .dynamic-island {
+      width: 118px;
+      height: 28px;
+      background: #090C10;
+      border-radius: 999px;
+      margin: 10px auto 6px;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      padding-right: 10px;
+    }
+
+    .camera-lens {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 35%, #234E70, #070A0E 70%);
+      border: 1px solid #1C2530;
+    }
+
+    /* App Header */
+    .app-header {
+      background: linear-gradient(135deg, var(--cl-navy-deep), var(--cl-navy));
+      color: #FFFFFF;
+      padding: 0.95rem 1.15rem 1rem;
+      border-bottom: 2.5px solid var(--cl-teal-light);
+    }
+
+    .app-brand {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .brand-left {
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+    }
+
+    .brand-title {
+      font-size: 0.92rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-pill {
+      font-size: 0.66rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #A7F3E6;
+      background: rgba(2, 195, 154, 0.16);
+      border: 1px solid rgba(2, 195, 154, 0.35);
+      padding: 0.18rem 0.5rem;
+      border-radius: 999px;
+    }
+
+    .app-subtitle {
+      font-size: 0.74rem;
+      color: #B8C9D9;
+      margin-top: 0.25rem;
+    }
+
+    /* Screen Content */
+    .screen-body {
+      padding: 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1.1rem;
+    }
+
+    /* Attached 2x2 KPI Grid */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.65rem;
+    }
+
+    .kpi-card {
+      background: var(--cl-surface);
+      border: 1px solid #E2ECEA;
+      border-radius: 14px;
+      padding: 0.8rem 0.85rem;
+      position: relative;
+      overflow: hidden;
+      box-shadow: 0 4px 12px -6px rgba(11, 37, 69, 0.08);
+    }
+
+    .kpi-card::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 3px;
+      background: var(--cl-teal-light);
+    }
+
+    .kpi-label {
+      font-size: 0.64rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #64788B;
+      margin-bottom: 0.35rem;
+      line-height: 1.25;
+    }
+
+    .kpi-value {
+      font-size: 1.35rem;
+      font-weight: 700;
+      color: var(--cl-navy);
+      line-height: 1.15;
+      margin-bottom: 0.4rem;
+    }
+
+    .kpi-value .unit {
+      font-size: 0.76rem;
+      font-weight: 500;
+      color: #52677D;
+      margin-left: 0.1rem;
+    }
+
+    .kpi-sub {
+      font-size: 0.71rem;
+      font-weight: 500;
+      color: #009B88;
+      line-height: 1.3;
+    }
+
+    /* Clinical Tailoring Section */
+    .tailor-section {
+      background: var(--cl-surface);
+      border: 1px solid var(--cl-border);
+      border-radius: 16px;
+      padding: 0.95rem;
+      box-shadow: 0 6px 18px -10px rgba(11, 37, 69, 0.12);
+    }
+
+    .tailor-eyebrow {
+      font-size: 0.65rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      color: var(--cl-teal);
+      margin-bottom: 0.2rem;
+    }
+
+    .tailor-heading {
+      font-size: 0.94rem;
+      font-weight: 700;
+      color: var(--cl-navy);
+      margin-bottom: 0.75rem;
+      line-height: 1.25;
+    }
+
+    .pathway-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+
+    .pathway-card {
+      background: var(--cl-surface-alt);
+      border: 1px solid #E3EDF3;
+      border-left: 3.5px solid var(--cl-teal);
+      border-radius: 11px;
+      padding: 0.7rem 0.75rem;
+    }
+
+    .pathway-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.4rem;
+      margin-bottom: 0.25rem;
+    }
+
+    .pathway-title {
+      font-size: 0.8rem;
+      font-weight: 700;
+      color: var(--cl-navy);
+    }
+
+    .signal-tag {
+      font-size: 0.65rem;
+      font-weight: 600;
+      color: #04786A;
+      background: var(--cl-teal-soft);
+      border: 1px solid var(--cl-teal-border);
+      padding: 0.1rem 0.42rem;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .pathway-desc {
+      font-size: 0.74rem;
+      color: var(--cl-muted);
+      line-height: 1.42;
+    }
+
+    .pathway-desc strong {
+      color: var(--cl-text);
+      font-weight: 600;
+    }
+
+    /* Home Indicator */
+    .home-bar-wrap {
+      padding: 0.4rem 0 0.65rem;
+      display: flex;
+      justify-content: center;
+      background: #F4F9F8;
+    }
+
+    .home-indicator {
+      width: 124px;
+      height: 4px;
+      border-radius: 999px;
+      background: #1B2838;
+      opacity: 0.85;
+    }
+  </style>
+</head>
+<body>
+  <div class="iphone-frame" role="region" aria-label="iPhone preview of CareLight Healthcare OPM summary">
+    <div class="iphone-screen">
+      <div class="dynamic-island" aria-hidden="true">
+        <div class="camera-lens"></div>
+      </div>
+
+      <header class="app-header">
+        <div class="app-brand">
+          <div class="brand-left">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M12 21s-7-4.5-9.2-9.4C1.1 7.8 3.6 4 7.5 4c2.1 0 3.7 1.1 4.5 2.4C12.8 5.1 14.4 4 16.5 4c3.9 0 6.4 3.8 4.7 7.6C19 16.5 12 21 12 21Z" stroke="#02C39A" stroke-width="2.1" stroke-linejoin="round"/>
+              <path d="M5.5 12h3.2l1.6-3.2 2.4 6.4 1.7-3.2h4" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="brand-title">CareLight Healthcare</span>
+          </div>
+          <span class="brand-pill">OPM Patch</span>
+        </div>
+        <div class="app-subtitle">Chest-Patch MCG · 30 s Window</div>
+      </header>
+
+      <main class="screen-body">
+        <!-- Attached 4 KPI Cards -->
+        <section class="kpi-grid" aria-label="Primary cardiac detection metrics">
+          <div class="kpi-card">
+            <div class="kpi-label">Beat Sensitivity</div>
+            <div class="kpi-value mono">100.0<span class="unit">%</span></div>
+            <div class="kpi-sub">32 / 32 beats outside burst detected</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-label">Positive Predictive Value</div>
+            <div class="kpi-value mono">100.0<span class="unit">%</span></div>
+            <div class="kpi-sub">Zero false-positive detections</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-label">Timing Error (Mean / Max)</div>
+            <div class="kpi-value mono">0.3<span class="unit">/ 0.9 ms</span></div>
+            <div class="kpi-sub">Sub-millisecond R-peak alignment</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-label">Mean Heart Rate</div>
+            <div class="kpi-value mono">72.2<span class="unit">bpm</span></div>
+            <div class="kpi-sub">Exact match vs. 72.2 bpm ground truth</div>
+          </div>
+        </section>
+
+        <!-- How Technical OPM Data Tailors Treatment -->
+        <section class="tailor-section" aria-label="How technical data tailors patient care">
+          <div class="tailor-eyebrow">Precision Care Engine</div>
+          <h2 class="tailor-heading">How Technical Data Tailors Treatment</h2>
+
+          <div class="pathway-list">
+            <article class="pathway-card">
+              <div class="pathway-top">
+                <span class="pathway-title">Ectopy & Arrhythmia Titration</span>
+                <span class="signal-tag mono">Early beat @ 18.0 s</span>
+              </div>
+              <p class="pathway-desc">
+                Flagged premature beats and <strong>0.3 ms</strong> R-peak precision help clinicians quantify ectopy burden, adjust antiarrhythmic dosing, and avoid false alarms during motion bursts (<strong>9.9–11.3 s</strong>).
+              </p>
+            </article>
+
+            <article class="pathway-card">
+              <div class="pathway-top">
+                <span class="pathway-title">Autonomic & Recovery Profiling</span>
+                <span class="signal-tag mono">SDNN 22 · RMSSD 32.8 ms</span>
+              </div>
+              <p class="pathway-desc">
+                Ultra-short-term HRV metrics (<strong>RMSSD</strong> vagal tone, <strong>SDNN</strong> variability, <strong>28 NN gaps</strong>) track autonomic stress and personalize cardiac rehab or beta-blocker/sleep regimens.
+              </p>
+            </article>
+
+            <article class="pathway-card">
+              <div class="pathway-top">
+                <span class="pathway-title">Magnetic Field & Patch Calibration</span>
+                <span class="signal-tag mono">27.2 pT R-peak · 7 ch</span>
+              </div>
+              <p class="pathway-desc">
+                Multi-sensor peak amplitudes (<strong>27.2–32.6 pT</strong>), torso-motion subtraction (<strong>53.3 → 0.12 pT</strong>), and bad-channel flags (<strong>MCG_2</strong>) account for chest geometry and patch contact to guide personalized follow-up.
+              </p>
+            </article>
+          </div>
+        </section>
+      </main>
+
+      <div class="home-bar-wrap" aria-hidden="true">
+        <div class="home-indicator"></div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
