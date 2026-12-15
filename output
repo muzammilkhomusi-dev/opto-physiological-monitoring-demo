@@ -1,0 +1,37 @@
+
+
+
+--- STAGE 0: simulate a recording ---
+  8 chest sensors + 1 reference, 30000 samples at 1000 Hz
+  true beats: 34  (one early beat at 18.00 s)
+  MCG_6 raw peak-to-peak: 497 pT  (junk dwarfs the 30 pT heartbeat)
+--- STAGE 1: dead / crazy sensors ---
+  flagged: ['MCG_2']   (expect ['MCG_2'])
+--- STAGE 2: movement bursts ---
+  burst found: 9.90 s to 11.30 s   (expect about 9.9 to 11.3)
+  biggest sudden jump left in reference after patching: 8.9 pT  (was 250 pT)
+--- STAGE 3: filtering ---
+  breathing  0.25 Hz:  43.3 pT ->  0.65 pT
+  mains hum 50.00 Hz:   7.6 pT ->  0.00 pT
+--- STAGE 4: subtract shared body-motion (reference sensor) ---
+  torso twist 0.60 Hz:  53.3 pT ->  0.12 pT
+  MCG_6 peak-to-peak now: 58 pT  (heartbeat is now visible)
+--- STAGE 5: combine good sensors into one heartbeat signal ---
+  used 7 sensors; combined signal peak: 32.6 pT
+--- STAGE 6: find heartbeats ---
+  beats detected: 32   (true beats outside the burst: 32)
+  mean R-peak height: 27.2 pT
+--- STAGE 7: rhythm + HRV (30 s only: treat as ultra-short-term estimates) ---
+  normal-to-normal gaps used : 28
+  mean heart rate            : 72.2 bpm
+  SDNN                       : 22.0 ms
+  RMSSD                      : 32.8 ms
+  early beats flagged at (s) : [18.0]
+--- STAGE 8: compare with the truth ---
+  beats found (sensitivity)  : 100.0 %
+  detections that are real   : 100.0 %
+  timing error (mean / max)  : 0.3 / 0.9 ms
+  true early beat at 18.00 s, flagged at [18.0]
+  heart rate  est 72.2 vs true 72.2 bpm
+  SDNN        est 22.0 vs true 22.0 ms
+  RMSSD       est 32.8 vs true 32.6 ms
