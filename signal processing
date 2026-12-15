@@ -1,0 +1,462 @@
+#Opto-physiological monitoring (OPM) pipeline 
+#Demo for a chest-patch magnetocardiogram that finds heartbeats, flags an early beat and computes (HRV).
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+
+import numpy as np
+from scipy.signal import butter, filtfilt, find_peaks, iirnotch, sosfiltfilt
+
+#######################################################################
+#DEMO SETTINGS/PARAMETERS
+#######################################################################
+@dataclass
+class Config:
+    #--- the recording ---
+    sfreq: float = 1000.0 #samples per second
+    duration_s: float = 30.0 #length of recording in seconds
+    n_channels: int = 8 #chest sensors (plus 1 extra reference sensor)
+    seed: int = 42 #random seed, so results are repeatable
+
+    #--- fake heart ---
+    rr_mean_s: float = 0.83 #average heart rate (~72 beats per minute)
+    rr_sd_s: float = 0.025 #natural beat-to-beat wobble
+    pvc_after_s: float = 17.5 #put one early beat
+    pvc_coupling_s: float = 0.42 #the early beat comes this soon after the previous beat
+
+    #--- fake movement burst ("cough") ---
+    cough_start_s: float = 10.0
+    cough_len_s: float = 1.2
+    cough_amp_t: float = 2.5e-10 # 250 pT jump
+
+    #--- filtering ---
+    highpass_hz: float = 0.5 #removes slow drift (breathing)
+    lowpass_hz: float = 40.0 #removes fast noise, keeps the sharp heartbeat spike
+    mains_hz: float = 50.0
+
+    #--- sensor / motion checks ---
+    bad_ch_low: float = 0.2 #sensor is "dead" if its size is < 0.2x the typical sensor
+    bad_ch_high: float = 5.0 #sensor is "crazy" if its size is > 5x the typical sensor
+    jump_k: float = 10.0 #movement
+    motion_merge_s: float = 2.0 #jumps closer together than this belong to one burst
+    motion_pad_s: float = 0.1 #extra safety margin around each burst
+
+    #--- beat finding and rhythm ---
+    min_rr_s: float = 0.35 #two heartbeats cannot be closer than this (so max ~170 bpm)
+    peak_frac: float = 0.5 #a bump must be at least half as tall as a typical beat
+    ectopic_frac: float = 0.75 #an interval < 75% of normal = early (premature) beat
+    missed_beat_frac: float = 1.6 #an interval > 1.6x normal = probably a missed beat
+
+#######################################################################
+# FAKE CARIDOGRAM RECORDING
+#######################################################################
+@dataclass
+class Recording:
+    data: np.ndarray # shape (n_channels + 1, n_samples), in tesla. LAST row = reference sensor
+    ch_names: list
+    sfreq: float
+    truth: dict = field(default_factory=dict)
+
+def _bump(t, centre, amp, width):
+    return amp * np.exp(-((t - centre) ** 2) / (2 * width ** 2))
+
+def simulate(cfg: Config) -> Recording:
+    rng = np.random.default_rng(cfg.seed)
+    fs, n = cfg.sfreq, cfg.n_channels
+    t = np.arange(0, cfg.duration_s, 1 / fs)
+
+    #--- 1. deciding WHEN each heartbeat happens ---
+    beats, is_pvc = [], []
+    t_next, pvc_done = 1.0, False
+    while t_next < cfg.duration_s - 1.0:
+        beats.append(t_next)
+        is_pvc.append(False)
+        rr = cfg.rr_mean_s + rng.normal(0, cfg.rr_sd_s)
+        if not pvc_done and t_next >= cfg.pvc_after_s:
+            #an early beat followed by a long "compensatory" pause
+            beats.append(t_next + cfg.pvc_coupling_s)
+            is_pvc.append(True)
+            t_next += 2 * rr
+            pvc_done = True
+        else:
+            t_next += rr
+    beats, is_pvc = np.array(beats), np.array(is_pvc)
+
+    #--- 2. draw the heartbeat shape (P, Q, R, S, T waves) at each beat time ---
+    cardiac = np.zeros_like(t)
+    for bt, pvc in zip(beats, is_pvc):
+        if pvc:
+            #an early beat looks different: wider spike, upside-down T wave, no P wave
+            cardiac += _bump(t, bt, 3.6e-11, 0.030) + _bump(t, bt + 0.30, -1.0e-11, 0.05)
+        else:
+            cardiac += (_bump(t, bt - 0.16, 3e-12, 0.020) #P
+                        + _bump(t, bt - 0.03, -4e-12, 0.008) #Q
+                        + _bump(t, bt, 3.0e-11, 0.012) #R (the tall spike, 30 pT)
+                        + _bump(t, bt + 0.03, -6e-12, 0.010) #S
+                        + _bump(t, bt + 0.25, 7e-12, 0.040)) #T
+
+    #--- 3. spread signal over sensors (sensors nearer the fake heart detect more) ---
+    weights = np.array([0.6, 0.8, 0.9, 1.2, 1.0, 1.3, 0.7, 0.9])[:n, None]
+    chest = weights * cardiac
+
+    #--- 4. the noise a chest patch would pick up ---
+    breathing = 4.5e-11 * np.sin(2 * np.pi * 0.25 * t) #slow chest movement
+    twist = 8.0e-11 * np.sin(2 * np.pi * 0.6 * t) #body movemment
+    hum = 8.0e-12 * np.sin(2 * np.pi * cfg.mains_hz * t) #mains electricity
+    noise = lambda: rng.normal(0, 1.2e-12, size=t.size) #random noise
+    gain = rng.uniform(0.8, 1.2, n) #each sensor detects noise to different extents
+    chest += gain[:, None] * (breathing + twist) + hum
+    chest += np.array([noise() for _ in range(n)])
+
+    #--- 5. the reference sensor: sits away from the heart, so it only detects the NOISE ---
+    ref = breathing + twist + hum + noise()
+
+    #--- 6. the cough: a sudden jump that hits every sensor by a different amount ---
+    i0 = int(cfg.cough_start_s * fs)
+    i1 = i0 + int(cfg.cough_len_s * fs)
+    step = np.zeros_like(t)
+    step[i0:i1] = cfg.cough_amp_t
+    chest += rng.uniform(0.5, 1.5, n)[:, None] * step
+    ref += step
+
+    chest[1, :] = 1e-18
+
+    return Recording(
+        data=np.vstack([chest, ref]),
+        ch_names=[f"MCG_{i + 1}" for i in range(n)] + ["REF"],
+        sfreq=fs,
+        truth=dict(beat_times=beats, is_pvc=is_pvc, cardiac=cardiac,
+                   cough=(cfg.cough_start_s, cfg.cough_start_s + cfg.cough_len_s)),
+    )
+
+def tone_amp(x, freq, sfreq):
+    """How big is the sine wave at `freq` Hz hiding in x? (same units as x). Used for before/after checks."""
+    t = np.arange(x.shape[-1]) / sfreq
+    return 2 * np.abs(np.sum(x * np.exp(-2j * np.pi * freq * t), axis=-1)) / x.shape[-1]
+
+#######################################################################
+#SENSOR MOVEMENT 
+#######################################################################
+def find_bad_channels(chest, cfg: Config):
+    """Returns a True/False list: True = this sensor is bad."""
+    size = chest.std(axis=1) #how much each sensor moves
+    typical = np.median(size) #the middle sensor
+    return (size == 0) | (size < cfg.bad_ch_low * typical) | (size > cfg.bad_ch_high * typical)
+
+
+#######################################################################
+#SIGNAL/CARDIOGRAM ACTIVITY
+#######################################################################
+def find_motion_windows(ref, cfg: Config):
+    """
+    Look at the reference sensor (it has no heartbeat, so any big sudden jump is movement).
+    Returns a list of (start_seconds, end_seconds).
+    """
+    jump = np.abs(np.diff(ref)) #how much the signal changes each millisecond
+    typical = np.median(jump)
+    spread = np.median(np.abs(jump - typical)) #normal variation
+    limit = typical + cfg.jump_k * 1.4826 * spread #anything above normal variation is suspicious
+    hits = np.flatnonzero(jump > limit) + 1 #sample numbers
+    if hits.size == 0:
+        return []
+    # jumps that are close together (the start and the end of one cough) belong to one burst
+    groups = np.split(hits, np.flatnonzero(np.diff(hits) > cfg.motion_merge_s * cfg.sfreq) + 1)
+    return [(max(g[0] / cfg.sfreq - cfg.motion_pad_s, 0.0), g[-1] / cfg.sfreq + cfg.motion_pad_s)
+            for g in groups]
+
+
+def windows_to_mask(windows, n_samples, sfreq):
+    """Turn [(start_s, end_s), ...] into a True/False list with one entry per sample (True = bad)."""
+    mask = np.zeros(n_samples, dtype=bool)
+    for start, end in windows:
+        mask[int(round(start * sfreq)):int(round(end * sfreq))] = True
+    return mask
+
+
+def patch_windows(data, mask):
+    """
+    Replace the bad stretch with a straight line joining the good samples either side.
+    Why: filtering a sudden jump makes it "ring" into the clean data around it. A straight line doesn't.
+    The heartbeats hidden inside the patch are lost, so we also skip them later in the HRV step.
+    """
+    out = data.copy()
+    idx = np.arange(data.shape[1])
+    for row in out:                                   # each row is one sensor (edited in place)
+        row[mask] = np.interp(idx[mask], idx[~mask], row[~mask])
+    return out
+
+#######################################################################
+#DIFFERENTIATING BETWEEN SIGNAL AND NOISE
+#######################################################################
+def filter_signals(data, cfg: Config):
+    #Band-pass: Only keep frequencies between highpass_hz and lowpass_hz.
+    #"filtfilt" runs the filter forwards then backwards, so beats don't get shifted in time.
+    sos = butter(4, [cfg.highpass_hz, cfg.lowpass_hz], btype="bandpass", fs=cfg.sfreq, output="sos")
+    out = sosfiltfilt(sos, data, axis=1)
+    #Notch: cut a narrow slice out at the mains frequency (50 Hz in the UK).
+    b, a = iirnotch(cfg.mains_hz, Q=30, fs=cfg.sfreq)
+    return filtfilt(b, a, out, axis=1)
+
+#######################################################################
+#REMOVING NOISE
+#######################################################################
+def regress_reference(chest, ref):
+    """
+    For each chest sensor, work out how much of the reference signal is in me and subtract it.
+    """
+    beta = (chest @ ref) / (ref @ ref)                # one number per chest sensor
+    return chest - beta[:, None] * ref[None, :]
+
+
+#######################################################################
+#COMBINING SIGNALS FROM SENSORS
+#######################################################################
+def combine_channels(good):
+    """
+    PCA: find the single pattern shared most strongly across sensors (the heartbeat),
+    and use it as a weighted average.
+    """
+    cov = good @ good.T / good.shape[1] #how the sensors move together
+    _, vecs = np.linalg.eigh(cov)
+    w = vecs[:, -1] #the strongest shared pattern
+    s = (w @ good) / np.sqrt(good.shape[0]) #combine; scale so it's like an "average sensor"
+    if np.mean(s ** 3) < 0: #make sure the R spikes point UP
+        s = -s
+    return s, np.abs(w)
+
+#######################################################################
+#HEART BEAT DETECTION
+#######################################################################
+def detect_beats(s, mask, cfg: Config):
+    """Returns sample numbers of the R peaks."""
+    #every bump that stands alone within min_rr_s (so a T wave next to an R wave loses out)
+    cand, _ = find_peaks(s, distance=int(cfg.min_rr_s * cfg.sfreq))
+    cand = cand[~mask[cand]] # ignore anything inside a motion burst
+    if cand.size == 0:
+        return cand
+    typical_beat = np.percentile(s[cand], 90) #height of a typical real beat
+    return cand[s[cand] > cfg.peak_frac * typical_beat] #keep only bumps tall enough to be beats
+
+#######################################################################
+#CARDIAC RHYTHMS 
+#######################################################################
+def analyse_rhythm(r_times, windows, cfg: Config):
+    rr = np.diff(r_times) * 1000.0                    # gaps between beats, in milliseconds
+
+    #1. Throw away gaps that touch a motion burst (we can't trust beats we couldn't see).
+    clean = np.ones(rr.size, dtype=bool)
+    for start, end in windows:
+        clean &= ~((r_times[1:] > start) & (r_times[:-1] < end))
+    median_rr = np.median(rr[clean])                  # the "normal" gap
+
+    #2. An early (premature) beat ends an unusually SHORT gap.
+    early = clean & (rr < cfg.ectopic_frac * median_rr)
+    ectopic_times = r_times[1:][early]
+
+    #3. An unusually LONG gap probably means we missed a beat (or it's the pause after an early beat).
+    too_long = rr > cfg.missed_beat_frac * median_rr
+
+    #4. "NN" gaps = normal-to-normal: clean, not short, not long, and not right after an early beat.
+    after_early = np.r_[False, early[:-1]]
+    nn = clean & ~early & ~too_long & ~after_early
+    if nn.sum() < 3:
+        raise ValueError("Not enough clean normal beats to compute HRV")
+
+    #5. HRV numbers. RMSSD only compares gaps that are NEIGHBOURS and both normal.
+    nn_ms = rr[nn]
+    neighbours = nn[:-1] & nn[1:]
+    diffs = np.diff(rr)[neighbours]
+    return dict(
+        n_beats=int(r_times.size),
+        n_nn=int(nn.sum()),
+        mean_hr_bpm=60000.0 / nn_ms.mean(),
+        sdnn_ms=nn_ms.std(ddof=1), #overall variability
+        rmssd_ms=float(np.sqrt(np.mean(diffs ** 2))), #beat-to-beat variability (vagal tone)
+        ectopic_times_s=ectopic_times,
+    )
+
+#######################################################################
+#COMPARISON WITH BASELINE
+#######################################################################
+def evaluate(rec: Recording, r_times, windows, cfg: Config, tol_s=0.05):
+    true_t, true_pvc = rec.truth["beat_times"], rec.truth["is_pvc"]
+    dist = np.abs(true_t[:, None] - r_times[None, :]) #true beat vs detected beat
+
+    #only score true beats (outside motion bursts)
+    visible = np.ones(true_t.size, dtype=bool)
+    for start, end in windows:
+        visible &= ~((true_t >= start) & (true_t <= end))
+
+    found = dist.min(axis=1) < tol_s #was each true beat detected?
+    sensitivity = found[visible].mean() #fraction of real beats found
+    ppv = (dist.min(axis=0) < tol_s).mean() #fraction of real detections
+    timing_ms = dist.min(axis=1)[found & visible] * 1000 #how far off was each one?
+
+    #same HRV code, fed the TRUE beat times = the answer we should get
+    truth_hrv = analyse_rhythm(true_t, windows, cfg)
+    return dict(sensitivity=sensitivity, ppv=ppv,
+                timing_mean_ms=timing_ms.mean(), timing_max_ms=timing_ms.max(),
+                truth_hrv=truth_hrv, true_pvc_time=true_t[true_pvc][0])
+
+
+#######################################################################
+#THE DEMO
+#######################################################################
+def run_pipeline(cfg: Config | None = None, upto: int = 8, verbose: bool = True):
+    cfg = cfg or Config()
+    say = print if verbose else (lambda *a, **k: None)
+    fs, n, show = cfg.sfreq, cfg.n_channels, 5          # `show` = MCG_6, the channel we print numbers for
+    st = {"cfg": cfg}
+
+    # ---------- STAGE 0 ----------
+    say("--- STAGE 0: simulate a recording ---")
+    rec = simulate(cfg)
+    chest, ref = rec.data[:n], rec.data[n]
+    st.update(rec=rec)
+    pvc_t = rec.truth["beat_times"][rec.truth["is_pvc"]][0]
+    say(f"  {n} chest sensors + 1 reference, {rec.data.shape[1]} samples at {fs:.0f} Hz")
+    say(f"  true beats: {len(rec.truth['beat_times'])}  (one early beat at {pvc_t:.2f} s)")
+    say(f"  MCG_6 raw peak-to-peak: {np.ptp(chest[show]) * 1e12:.0f} pT  (junk dwarfs the 30 pT heartbeat)")
+    if upto < 1:
+        return st
+
+    # ---------- STAGE 1 ----------
+    say("--- STAGE 1: dead / crazy sensors ---")
+    bad_ch = find_bad_channels(chest, cfg)
+    st.update(bad_ch=bad_ch)
+    say(f"  flagged: {[rec.ch_names[i] for i in np.flatnonzero(bad_ch)]}   (expect ['MCG_2'])")
+    if upto < 2:
+        return st
+
+    # ---------- STAGE 2 ----------
+    say("--- STAGE 2: movement bursts ---")
+    windows = find_motion_windows(ref, cfg)
+    mask = windows_to_mask(windows, rec.data.shape[1], fs)
+    patched = patch_windows(rec.data, mask)
+    st.update(windows=windows, mask=mask, patched=patched)
+    for a, b in windows:
+        say(f"  burst found: {a:.2f} s to {b:.2f} s   (expect about 9.9 to 11.3)")
+    say(f"  biggest sudden jump left in reference after patching: "
+        f"{np.abs(np.diff(patched[n])).max() * 1e12:.1f} pT  (was {np.abs(np.diff(ref)).max() * 1e12:.0f} pT)")
+    if upto < 3:
+        return st
+
+    # ---------- STAGE 3 ----------
+    say("--- STAGE 3: filtering ---")
+    filtered = filter_signals(patched, cfg)
+    st.update(filtered=filtered)
+    for f, label in [(0.25, "breathing"), (cfg.mains_hz, "mains hum")]:
+        before = tone_amp(patched[show], f, fs) * 1e12
+        after = tone_amp(filtered[show], f, fs) * 1e12
+        say(f"  {label:9s} {f:5.2f} Hz: {before:5.1f} pT -> {after:5.2f} pT")
+    if upto < 4:
+        return st
+
+    # ---------- STAGE 4 ----------
+    say("--- STAGE 4: subtract shared body-motion (reference sensor) ---")
+    cleaned = regress_reference(filtered[:n], filtered[n])
+    st.update(cleaned=cleaned)
+    before = tone_amp(filtered[show], 0.6, fs) * 1e12
+    after = tone_amp(cleaned[show], 0.6, fs) * 1e12
+    say(f"  torso twist 0.60 Hz: {before:5.1f} pT -> {after:5.2f} pT")
+    say(f"  MCG_6 peak-to-peak now: {np.ptp(cleaned[show]) * 1e12:.0f} pT  (heartbeat is now visible)")
+    if upto < 5:
+        return st
+
+    # ---------- STAGE 5 ----------
+    say("--- STAGE 5: combine good sensors into one heartbeat signal ---")
+    good = ~bad_ch
+    s, w = combine_channels(cleaned[good])
+    st.update(s=s, pca_weights=w)
+    say(f"  used {good.sum()} sensors; combined signal peak: {s.max() * 1e12:.1f} pT")
+    if upto < 6:
+        return st
+
+    # ---------- STAGE 6 ----------
+    say("--- STAGE 6: find heartbeats ---")
+    peaks = detect_beats(s, mask, cfg)
+    r_times = peaks / fs
+    st.update(peaks=peaks, r_times=r_times)
+    say(f"  beats detected: {peaks.size}   (true beats outside the burst: "
+        f"{sum(not any(a <= t <= b for a, b in windows) for t in rec.truth['beat_times'])})")
+    say(f"  mean R-peak height: {s[peaks].mean() * 1e12:.1f} pT")
+    if upto < 7:
+        return st
+
+    # ---------- STAGE 7 ----------
+    say("--- STAGE 7: rhythm + HRV (30 s only: treat as ultra-short-term estimates) ---")
+    hrv = analyse_rhythm(r_times, windows, cfg)
+    st.update(hrv=hrv)
+    say(f"  normal-to-normal gaps used : {hrv['n_nn']}")
+    say(f"  mean heart rate            : {hrv['mean_hr_bpm']:.1f} bpm")
+    say(f"  SDNN                       : {hrv['sdnn_ms']:.1f} ms")
+    say(f"  RMSSD                      : {hrv['rmssd_ms']:.1f} ms")
+    say(f"  early beats flagged at (s) : {[round(float(x), 2) for x in hrv['ectopic_times_s']]}")
+    if upto < 8:
+        return st
+
+    # ---------- STAGE 8 ----------
+    say("--- STAGE 8: compare with the truth ---")
+    ev = evaluate(rec, r_times, windows, cfg)
+    th = ev["truth_hrv"]
+    st.update(eval=ev)
+    say(f"  beats found (sensitivity)  : {ev['sensitivity'] * 100:.1f} %")
+    say(f"  detections that are real   : {ev['ppv'] * 100:.1f} %")
+    say(f"  timing error (mean / max)  : {ev['timing_mean_ms']:.1f} / {ev['timing_max_ms']:.1f} ms")
+    say(f"  true early beat at {ev['true_pvc_time']:.2f} s, flagged at "
+        f"{[round(float(x), 2) for x in hrv['ectopic_times_s']]}")
+    say(f"  heart rate  est {hrv['mean_hr_bpm']:.1f} vs true {th['mean_hr_bpm']:.1f} bpm")
+    say(f"  SDNN        est {hrv['sdnn_ms']:.1f} vs true {th['sdnn_ms']:.1f} ms")
+    say(f"  RMSSD       est {hrv['rmssd_ms']:.1f} vs true {th['rmssd_ms']:.1f} ms")
+    return st
+
+
+#######################################################################
+#CARIDOGRAM
+#######################################################################
+def plot_summary(st, path):
+    import matplotlib
+    matplotlib.use("Agg") #draw to a file, no window needed
+    import matplotlib.pyplot as plt
+
+    rec, s, peaks, hrv = st["rec"], st["s"], st["peaks"], st["hrv"]
+    t = np.arange(rec.data.shape[1]) / rec.sfreq
+    fig, ax = plt.subplots(2, 1, figsize=(12, 6), sharex=True)
+    ax[0].plot(t, rec.data[5] * 1e12, lw=0.6)
+    ax[0].set_title("Raw MCG_6 (breathing, twist, 50 Hz hum and a cough on top of the heartbeat)")
+    ax[1].plot(t, s * 1e12, lw=0.6)
+    ax[1].plot(t[peaks], s[peaks] * 1e12, "o", ms=4, label="detected beats")
+    for k, e in enumerate(hrv["ectopic_times_s"]):
+        ax[1].axvline(e, color="red", ls="--", label="early beat" if k == 0 else None)
+    ax[1].set_title("Cleaned and combined signal")
+    for a in ax:
+        for k, (start, end) in enumerate(st["windows"]):
+            a.axvspan(start, end, color="orange", alpha=0.25, label="motion burst" if (a is ax[1] and k == 0) else None)
+        a.set_ylabel("pT")
+    ax[1].set_xlabel("seconds")
+    ax[1].legend(loc="upper right")
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    print(f"  picture saved to {path}")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Synthetic OPM-MCG cleaning + HRV pipeline")
+    p.add_argument("--upto", type=int, default=8, choices=range(9), metavar="N",
+                   help="run stages 0..N then stop (default 8 = everything)")
+    p.add_argument("--seed", type=int, default=42, help="random seed for the fake recording")
+    p.add_argument("--plot", metavar="PNG", help="save a picture (needs --upto 7 or higher)")
+    args = p.parse_args()
+
+    st = run_pipeline(Config(seed=args.seed), upto=args.upto)
+    if args.plot:
+        if "hrv" in st:
+            plot_summary(st, args.plot)
+        else:
+            print("  --plot needs --upto 7 or higher")
+
+
+if __name__ == "__main__":
+    main()
